@@ -1,7 +1,7 @@
 # WhiteDNS transport changes — 2026-10-18
 
-Original: Lantern Soar v0.2.3, commit a8af533d82284f5e6ab13b706552596c108bacf2.
-Source: https://github.com/getlantern/soar/tree/v0.2.3
+Current base: Lantern Soar v0.2.6, commit 2a113bf20907a305c6bfb4b0f49141a88a10b5ce.
+Source: https://github.com/getlantern/soar/tree/v0.2.6
 License: Apache-2.0 (the complete upstream LICENSE is retained).
 
 WhiteDNS modifies client.go, session.go and stream.go and adds query_size.go and

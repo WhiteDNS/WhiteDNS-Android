@@ -1,6 +1,7 @@
 package soar
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -28,7 +29,8 @@ type ServerConfig struct {
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
 	// MaxHold caps how long an idle poll is held waiting for data. Default 1.5s.
 	MaxHold time.Duration
-	// LossTimeout declares a downstream packet lost if neither acked nor reported. Default 3s.
+	// LossTimeout declares a downstream packet lost if neither acked nor reported. Default 3s; a
+	// session on a slower path waits twice its acknowledgement RTT instead, up to 10 s.
 	LossTimeout time.Duration
 	// IdleTimeout ends sessions that send nothing. Default 2m.
 	IdleTimeout time.Duration
@@ -48,9 +50,25 @@ type ServerConfig struct {
 	// fit the session's queue.
 	MaxStreams int
 	Logger     *slog.Logger
+
+	// tlsPort is the destination port whose streams hold for their first record (see
+	// serveStream), firstRecordWait how long they hold, and redialTimeout how long a redial may
+	// take; set by tests.
+	tlsPort         string
+	firstRecordWait time.Duration
+	redialTimeout   time.Duration
 }
 
 func (c *ServerConfig) setDefaults() {
+	if c.tlsPort == "" {
+		c.tlsPort = "443"
+	}
+	if c.firstRecordWait <= 0 {
+		c.firstRecordWait = firstRecordWait
+	}
+	if c.redialTimeout <= 0 {
+		c.redialTimeout = redialTimeout
+	}
 	if c.Dial == nil {
 		d := &net.Dialer{Timeout: 15 * time.Second, Control: PublicOnly}
 		ports := c.AllowPorts
@@ -648,7 +666,132 @@ func (ss *srvSession) serveStream(st *stream) {
 		c.Close()
 		return
 	}
-	ctx, cancel := context.WithTimeout(ss.srv.ctx, 30*time.Second)
+	up, err := ss.dial(st, addr, 30*time.Second)
+	if err != nil {
+		ss.refuse(st, addr, err)
+		return
+	}
+	dialed := time.Now()
+	// Tell the client the destination is reachable: a caller that must know a connection is up
+	// before sending (kindling's connect phase) waits for this.
+	ss.mu.Lock()
+	ss.queueCtrl(ctrl{typ: frOpened, id: st.id})
+	ss.mu.Unlock()
+	ss.flush()
+	// A destination may give a new connection only seconds to finish its TLS handshake: Google's
+	// front end closes one that hasn't within about 10 s of the TCP connect. Through the tunnel the
+	// client can't start the handshake until OPENED reaches it, and its ClientHello and the rest
+	// of the handshake each take round trips of seconds, so the connection dialed above can run
+	// out of time. On a TLS port, where the client speaks first, the server holds the stream until
+	// its first record is whole, and unless that came at once, sends it on a connection dialed
+	// then, so the destination's clock starts with the handshake. Other ports relay at once, as a
+	// destination there may speak first.
+	if !holdsFirstRecord(addr, ss.srv.cfg.tlsPort) {
+		relay(c, up, nil)
+		return
+	}
+	first, isTLS, err := readFirstRecord(c, ss.srv.cfg.firstRecordWait)
+	if err != nil {
+		up.Close()
+		c.Close()
+		return
+	}
+	if isTLS && time.Since(dialed) > reuseDialWithin {
+		// The first connection may still be inside the destination's window, so it carries the
+		// stream if the new one can't be had, and the redial gets only a short time: a dial that
+		// hangs would otherwise hold the record until that window had closed too.
+		if fresh, err := ss.dial(st, addr, ss.srv.cfg.redialTimeout); err == nil {
+			up.Close()
+			up = fresh
+		}
+	}
+	relay(c, up, first)
+}
+
+// holdsFirstRecord reports whether a stream to addr holds for its first record: on tlsPort, 443
+// unless a test says otherwise, TLS clients speak first.
+func holdsFirstRecord(addr, tlsPort string) bool {
+	_, port, err := net.SplitHostPort(addr)
+	return err == nil && port == tlsPort
+}
+
+// reuseDialWithin is how soon after the first dial a stream's first TLS record must arrive for
+// that connection to carry it, rather than a fresh one.
+const reuseDialWithin = time.Second
+
+// redialTimeout bounds the dial that replaces a stream's first connection. A dial from the server
+// to a destination takes milliseconds, and the first connection, kept if the redial fails, is
+// running out its handshake window meanwhile.
+const redialTimeout = 2 * time.Second
+
+// firstRecordWait bounds how long a confirmed connection waits for the client's first record. A
+// kindling round tripper holds an untaken connection for 10 s, and its request still has to cross
+// the tunnel.
+const firstRecordWait = time.Minute
+
+// maxTLSRecord is the largest plaintext TLS record, as a ClientHello arrives in (RFC 8446 §5.1).
+const maxTLSRecord = 1 << 14
+
+// readFirstRecord reads the client's first bytes: a whole TLS record when they start one, as a
+// ClientHello does, and otherwise just the bytes that showed they don't, which are relayed with
+// what follows. A stream the client finished early returns what it sent, with no error; err is
+// set only when the stream failed or the first record didn't arrive whole within wait.
+func readFirstRecord(c *Conn, wait time.Duration) (first []byte, isTLS bool, err error) {
+	c.SetReadDeadline(time.Now().Add(wait))
+	defer c.SetReadDeadline(time.Time{})
+	var hdr [5]byte
+	n, err := io.ReadFull(c, hdr[:1])
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if hdr[0] != recordTypeHandshake {
+		return hdr[:n], false, nil
+	}
+	n, err = io.ReadFull(c, hdr[1:2])
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return hdr[:1], false, nil
+		}
+		return nil, false, err
+	}
+	// Every TLS version's record carries major version 3; anything else isn't TLS, and is
+	// relayed without waiting for a length that means nothing.
+	if hdr[1] != 3 {
+		return hdr[:2], false, nil
+	}
+	n, err = io.ReadFull(c, hdr[2:])
+	if err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return hdr[:2+n], false, nil
+		}
+		return nil, false, err
+	}
+	size := int(binary.BigEndian.Uint16(hdr[3:]))
+	if size > maxTLSRecord {
+		return hdr[:], false, nil
+	}
+	first = make([]byte, 5+size)
+	copy(first, hdr[:])
+	n, err = io.ReadFull(c, first[5:])
+	if err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return first[:5+n], true, nil
+		}
+		return nil, false, err
+	}
+	return first, true, nil
+}
+
+// recordTypeHandshake is the TLS content type a ClientHello's record carries.
+const recordTypeHandshake = 22
+
+// dial connects to the stream's destination, within timeout. Aborting the stream cancels it.
+func (ss *srvSession) dial(st *stream, addr string, timeout time.Duration) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ss.srv.ctx, timeout)
+	defer cancel()
 	go func() {
 		select {
 		case <-st.aborted:
@@ -656,34 +799,24 @@ func (ss *srvSession) serveStream(st *stream) {
 		case <-ctx.Done():
 		}
 	}()
-	up, err := ss.srv.cfg.Dial(ctx, "tcp", addr)
-	cancel()
-	if err == nil {
-		// Tell the client the destination is reachable: a caller that must know a connection
-		// is up before sending (kindling's connect phase) waits for this.
-		ss.mu.Lock()
-		ss.queueCtrl(ctrl{typ: frOpened, id: st.id})
-		ss.mu.Unlock()
-		ss.flush()
-	}
-	if err != nil {
-		ss.srv.cfg.Logger.Debug("dial failed", "addr", addr, "err", err)
-		ss.mu.Lock()
-		ss.queueCtrl(ctrl{typ: frReset, id: st.id, val: 1})
-		st.abort(err)
-		ss.maybeRemove(st)
-		ss.mu.Unlock()
-		ss.flush()
-		return
-	}
-	relay(c, up)
+	return ss.srv.cfg.Dial(ctx, "tcp", addr)
 }
 
-// relay copies both ways and closes both ends when done.
+// refuse resets a stream whose destination couldn't be reached.
+func (ss *srvSession) refuse(st *stream, addr string, err error) {
+	ss.srv.cfg.Logger.Debug("dial failed", "addr", addr, "err", err)
+	ss.mu.Lock()
+	ss.queueCtrl(ctrl{typ: frReset, id: st.id, val: 1})
+	st.abort(err)
+	ss.maybeRemove(st)
+	ss.mu.Unlock()
+	ss.flush()
+}
+
 // relay copies both ways and closes both ends when done. A clean EOF half-closes the other side;
 // any error (a reset stream, a closed session, a failed destination) closes the destination so
 // the opposite copy can't stay blocked on it.
-func relay(c *Conn, up net.Conn) {
+func relay(c *Conn, up net.Conn, first []byte) {
 	// Close the destination when the stream is aborted or the session ends, or, once the client
 	// stops reading (the stream dies without an abort), as soon as the upload has been delivered:
 	// after a client FIN nothing else would unblock a download copy reading the destination.
@@ -706,7 +839,9 @@ func relay(c *Conn, up net.Conn) {
 		up.Close()
 	}()
 	go func() {
-		if _, err := io.Copy(up, c); err != nil {
+		// first, bytes already read from the stream, goes ahead of the rest, so its write is
+		// cancelled like any other.
+		if _, err := io.Copy(up, io.MultiReader(bytes.NewReader(first), c)); err != nil {
 			up.Close()
 		} else if cw, ok := up.(interface{ CloseWrite() error }); ok {
 			cw.CloseWrite()
@@ -894,12 +1029,7 @@ func (s *Server) sweep() {
 			s.mu.Unlock()
 			for _, ss := range sessions {
 				ss.mu.Lock()
-				for pn, p := range ss.sent {
-					if now.Sub(p.at) > s.cfg.LossTimeout {
-						dbg("srv TIMEOUT-LOSS down=%d up=%d streams=%d", pn, p.replyTo, len(p.streams))
-						ss.declareLost(pn)
-					}
-				}
+				ss.expireUnacked(now, s.cfg.LossTimeout)
 				idle := now.Sub(ss.lastSeen) > s.cfg.IdleTimeout || ss.closed ||
 					(!ss.used.Load() && now.Sub(ss.created) > 15*time.Second)
 				out := ss.drainLocked(now)
