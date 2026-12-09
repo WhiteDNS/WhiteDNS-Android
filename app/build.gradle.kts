@@ -9,7 +9,7 @@ val whiteDnsVersionCode = providers.gradleProperty("WHITE_DNS_VERSION_CODE")
     .map { it.toInt() }
     .orElse(42)
 val whiteDnsVersionName = providers.gradleProperty("WHITE_DNS_VERSION_NAME")
-    .orElse("1.6.18-rc1")
+    .orElse("1.6.18")
 
 android {
     namespace = "shop.whitedns.client"
