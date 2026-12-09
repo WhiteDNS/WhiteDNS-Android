@@ -227,6 +227,31 @@ func (c *Client) wantsCandidateLocked(now time.Time) bool {
 	return healthy < d.Want && probing < d.Concurrency
 }
 
+// failed reports whether candidate p failed without ever answering in time. One with no RTT
+// estimate yet gets a lateGrace first: its queries may only have expired too soon for it, and a
+// late answer in that time teaches it its round trip (onLate). A dead one is pruned that much
+// later, however many probes it sends meanwhile.
+func (p *path) failed(now time.Time) bool {
+	if p.outN < 3 {
+		p.doomed = time.Time{} // its losses were reset: judge it afresh
+		return false
+	}
+	// Once the grace has run out, a probe still in flight doesn't extend it.
+	if !p.hasRTT && !p.doomed.IsZero() && now.Sub(p.doomed) >= lateGrace {
+		return true
+	}
+	if p.inflight > 0 {
+		return false
+	}
+	if p.hasRTT {
+		return true
+	}
+	if p.doomed.IsZero() {
+		p.doomed = now
+	}
+	return false
+}
+
 // discoverLocked adds candidate paths at the configured pace while too few paths are healthy,
 // and prunes candidates that failed without ever answering.
 func (c *Client) discoverLocked(now time.Time) {
@@ -243,7 +268,7 @@ func (c *Client) discoverLocked(now time.Time) {
 			if p.healthy(now) {
 				healthy++
 			}
-		case p.candidate && (p.outN >= 3 && p.inflight == 0 || p.tcp != nil && now.Sub(p.created) > 10*time.Second):
+		case p.candidate && (p.failed(now) || p.tcp != nil && now.Sub(p.created) > 10*time.Second):
 			if p.tcp != nil {
 				p.tcp.stop()
 			}

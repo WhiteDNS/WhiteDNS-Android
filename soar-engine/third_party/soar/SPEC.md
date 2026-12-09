@@ -459,7 +459,13 @@ The reference server holds at most 128 queries per session; past that it answers
   need an acknowledgement, and an idle session would never go quiet.
 - When to declare a downstream packet lost is the server's choice. The reference declares a packet
   lost when one sent later has been acknowledged and it has been outstanding more than 9/8 of the
-  smoothed acknowledgement RTT. It also declares lost any packet unacknowledged for 3 s.
+  smoothed acknowledgement RTT. It also declares lost any packet unacknowledged for 3 s, or for
+  twice the smoothed acknowledgement RTT on a slower path, up to 10 s. An acknowledgement of a
+  packet already declared lost still updates the RTT, counting at most 5 s, since its data was
+  resent under a new packet number: otherwise a path whose every acknowledgement takes longer than
+  3 s would never raise the timeout. The RTT is one per session, so with paths of different speeds
+  the 9/8 rule can still declare a slow path's packets lost early, and a fast path's losses are
+  found more slowly.
 
 ### 7.4 Ending a session
 
@@ -506,7 +512,10 @@ application data (vectors: `stream_open`). The server dials the destination over
 - If the dial succeeds, the server sends **OPENED** and relays bytes both ways.
 - If the dial fails or the destination isn't allowed, the server sends **RESET_STREAM** with code 1.
 
-The client may send application data before OPENED arrives.
+The client may send application data before OPENED arrives. A server may still end a stream after
+OPENED, for instance when the client's first bytes never come (see §9), so a client MUST accept
+RESET_STREAM after OPENED and treat it as the stream failing. A server MAY wait for the client's
+first bytes before relaying the destination's; the reference server does on port 443 (§9).
 
 ### 8.3 Flow control
 
@@ -537,6 +546,11 @@ None of this affects compatibility, but it's most of why Soar performs as it doe
 - **Every resolver is a path,** with its own RTT estimate, loss record and congestion window. The
   window grows like TCP's and shrinks on *runs* of losses, so rate limits slow a path but random
   loss doesn't.
+- **A slow path learns its RTT from late answers.** A query times out after 1 s until its path
+  has an estimate, and after at most 6 s once it does, plus the hold for a poll. An answer up to
+  3 s past its timeout is still used, and is an RTT sample while the path's queries keep timing
+  out and nothing on it answers in time, so a path whose resolvers take up to about 4 s per
+  query isn't written off as lost.
 - **Name length** starts at 101 characters on every path, since some networks drop longer names.
   After 3 successes it probes 253 with a fully padded packet.
 - **Answer size** starts at class 0 (512 bytes) and is trialled upward against a 512-byte baseline.
@@ -547,6 +561,15 @@ None of this affects compatibility, but it's most of why Soar performs as it doe
 - **TCP/53 fallback:** a resolver whose UDP path never answers gets a TCP path.
 - **Hold:** the client asks for 500 ms. It keeps `2 + backlog` polls outstanding while it has
   streams open, and none when idle.
+- **A late ClientHello gets a fresh connection:** some destinations, such as Google's front end,
+  close a connection whose TLS handshake hasn't finished within about 10 s of the TCP connect,
+  and through the tunnel a handshake takes round trips of seconds. On port 443 the server reads
+  the client's first TLS record whole before relaying. Unless it arrived within a second of the
+  dial that sent OPENED, the server sends it on a connection dialed then, and keeps the first one
+  only if that dial fails within 2 s. Other ports relay at once, since a destination there may
+  speak first. A destination on port 443 that speaks before the client does gets nothing from
+  the reference server: its greeting is held with the stream, which the server closes after a
+  minute without a first record.
 - **Server safety:** the server dials only public addresses on ports 80 and 443. It caps sessions
   and streams, rate-limits the bytes answered to each source /24 or /48 (amplification), and runs
   hellos on a bounded worker pool.
